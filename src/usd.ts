@@ -13,17 +13,11 @@ const MIN_FRACTION_DIGITS = 2;
  * digits are kept so the value reads as currency; sub-cent precision is
  * preserved when present (`"1"` → `"0.000001"`).
  *
- * A value that is not a well-formed integer string is returned unchanged, so a
- * surprising gateway payload surfaces verbatim rather than as `NaN`.
+ * The caller has already checked that the value is an integer; anything else
+ * throws.
  */
 export function microsToUsd(micros: string): string {
-  const trimmed = micros.trim();
-  let value: bigint;
-  try {
-    value = BigInt(trimmed);
-  } catch {
-    return micros;
-  }
+  const value = BigInt(micros);
   const negative = value < 0n;
   const abs = negative ? -value : value;
   const whole = abs / MICROS_PER_USD;

@@ -2,11 +2,18 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
-import { collectArtifactFiles, shouldUpload } from './artifact';
+import {
+  collectArtifactFiles,
+  commonDirectory,
+  shouldUpload,
+  uploadArtifacts,
+  type ArtifactUploader,
+} from './artifact';
 import type { Config } from './inputs';
 import type { AttestSummary } from './outcome';
+import { merkle, singleItem } from './test-support';
 
 describe('shouldUpload', () => {
   it('honors an explicit true/false', () => {
@@ -113,5 +120,59 @@ describe('collectArtifactFiles', () => {
       certificates_written: 0,
     } as unknown as AttestSummary);
     expect(files).toEqual([]);
+  });
+});
+
+describe('uploadArtifacts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'poe-attest-upload-'));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  const work = join(dir, 'work');
+  mkdirSync(join(dir, 'reports'), { recursive: true });
+  mkdirSync(work);
+  const receiptOut = join(dir, 'reports', 'poe-receipt.json');
+  const manifest = join(work, 'poe-manifest.json');
+  writeFileSync(receiptOut, '{}');
+  writeFileSync(manifest, '{}');
+
+  function upload(
+    artifactName: string | null,
+    summary: AttestSummary,
+    uploadArtifact: ArtifactUploader['uploadArtifact'],
+  ) {
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const config = { uploadArtifact: 'true', artifactName, receiptOut, workingDirectory: work };
+    return uploadArtifacts(config as unknown as Config, summary, { uploadArtifact });
+  }
+
+  it('gives different records different artifact names unless one is set', async () => {
+    const uploader = vi.fn<ArtifactUploader['uploadArtifact']>(async () => ({ id: 1 }));
+    const first = await upload(null, singleItem, uploader);
+    const second = await upload(null, { ...merkle, certificates_written: 0 }, uploader);
+    expect(first).not.toBe(second);
+    expect(await upload('mine', singleItem, uploader)).toBe('mine');
+    expect(uploader.mock.calls.map(([name]) => name)).toEqual([first, second, 'mine']);
+  });
+
+  it('uploads files from outside the working directory', async () => {
+    const uploader = vi.fn<ArtifactUploader['uploadArtifact']>(async () => ({ id: 1 }));
+    await upload(null, { ...merkle, manifest_path: manifest, certificates_written: 0 }, uploader);
+    expect(uploader.mock.calls[0]?.slice(1)).toEqual([[receiptOut, manifest], dir]);
+  });
+
+  it('returns null when the upload fails', async () => {
+    const failing = async () => {
+      throw new Error('409 conflict');
+    };
+    expect(await upload(null, singleItem, failing)).toBeNull();
+  });
+});
+
+describe('commonDirectory', () => {
+  it('finds the deepest shared directory by whole path segments', () => {
+    expect(commonDirectory(['/a/b/x.json'])).toBe('/a/b');
+    expect(commonDirectory(['/a/b/x.json', '/a/b/c/y.json'])).toBe('/a/b');
+    expect(commonDirectory(['/a/bc/x.json', '/a/b/y.json'])).toBe('/a');
+    expect(commonDirectory(['/a/x.json', '/b/y.json'])).toBe('/');
   });
 });

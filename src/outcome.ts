@@ -18,8 +18,8 @@ export interface AttestSummary {
   leaf_count?: number;
   ar_uri?: string;
   price_usd_micros?: string;
-  balance_after_usd_micros: string;
-  idempotency_key?: string;
+  /** Absent when the gateway answered with a record that had failed before. */
+  balance_after_usd_micros?: string;
   replayed: boolean;
   manifest_path?: string;
   manifest_sha2_256?: string;
@@ -27,6 +27,8 @@ export interface AttestSummary {
   certificates_written?: number;
   wait_target: string;
   wait_reached: boolean;
+  /** Why the wait ended early although the record is published, when it did. */
+  wait_error?: string;
 }
 
 /** The fields of the receipt file the action reads (the signer is receipt-only). */
@@ -79,24 +81,71 @@ function tryParseObject(text: string): Record<string, unknown> | null {
   return null;
 }
 
-/**
- * Parse the CLI's `--json` summary from captured stdout. The summary is a single
- * JSON line; the whole stream is tried first, then each line from the end, so a
- * stray leading line never defeats the parse.
- */
-export function parseSummary(stdout: string): AttestSummary {
-  const whole = tryParseObject(stdout.trim());
-  if (whole !== null && typeof whole['id'] === 'string') return whole as unknown as AttestSummary;
+/** What each summary field has to look like, and whether it may be absent. */
+interface FieldRule {
+  type: 'string' | 'number' | 'boolean';
+  optional: boolean;
+  pattern?: RegExp;
+}
 
-  const lines = stdout.split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]?.trim();
-    if (line === undefined || line === '') continue;
-    const parsed = tryParseObject(line);
-    if (parsed !== null && typeof parsed['id'] === 'string')
-      return parsed as unknown as AttestSummary;
+const HEX64 = /^[0-9a-f]{64}$/;
+const MICROS = /^-?[0-9]{1,20}$/;
+
+/**
+ * The gateway is chosen by the user and trusted by nobody: several of these
+ * values are its words, passed on by the CLI. They end up in step outputs, which
+ * workflows paste into shell commands, and in the markdown of the job summary,
+ * so each is held to its exact form here, before any of them is used.
+ */
+const SUMMARY_FIELDS: Record<string, FieldRule> = {
+  mode: { type: 'string', optional: false, pattern: /^[a-z][a-z-]{0,31}$/ },
+  record: { type: 'string', optional: false, pattern: /^(items|merkle)$/ },
+  id: { type: 'string', optional: false, pattern: /^poe_[0-9a-hj-km-np-tv-z]{26}$/ },
+  tx_hash: { type: 'string', optional: true, pattern: HEX64 },
+  status: { type: 'string', optional: false, pattern: /^[a-z][a-z_-]{0,63}$/ },
+  item_sha2_256: { type: 'string', optional: true, pattern: HEX64 },
+  root: { type: 'string', optional: true, pattern: HEX64 },
+  leaf_count: { type: 'number', optional: true },
+  ar_uri: { type: 'string', optional: true, pattern: /^ar:\/\/[A-Za-z0-9_-]{1,128}$/ },
+  price_usd_micros: { type: 'string', optional: true, pattern: MICROS },
+  balance_after_usd_micros: { type: 'string', optional: true, pattern: MICROS },
+  replayed: { type: 'boolean', optional: false },
+  manifest_path: { type: 'string', optional: true },
+  certificates_written: { type: 'number', optional: true },
+  wait_target: { type: 'string', optional: false, pattern: /^(confirmed|submitted)$/ },
+  wait_reached: { type: 'boolean', optional: false },
+  wait_error: { type: 'string', optional: true },
+};
+
+function checkSummary(value: Record<string, unknown>): AttestSummary {
+  for (const [name, rule] of Object.entries(SUMMARY_FIELDS)) {
+    const field = value[name];
+    if (field === undefined || field === null) {
+      if (rule.optional) continue;
+      throw new Error(`the CLI JSON summary has no ${name}`);
+    }
+    const wellFormed =
+      typeof field === rule.type &&
+      (rule.type !== 'number' || (Number.isSafeInteger(field) && (field as number) >= 0)) &&
+      (rule.pattern === undefined || rule.pattern.test(field as string));
+    if (!wellFormed) {
+      throw new Error(`the CLI JSON summary has a malformed ${name}: ${JSON.stringify(field)}`);
+    }
   }
-  throw new Error('could not parse the CLI JSON summary from stdout');
+  return value as unknown as AttestSummary;
+}
+
+/**
+ * Read the CLI's `--json` summary from captured stdout: the last line that is a
+ * JSON object with an `id`, so a stray line around it never defeats the parse.
+ * Returns null when there is none, and throws when one is there but malformed.
+ */
+export function parseSummary(stdout: string): AttestSummary | null {
+  for (const line of stdout.split('\n').reverse()) {
+    const parsed = tryParseObject(line);
+    if (parsed !== null && 'id' in parsed) return checkSummary(parsed);
+  }
+  return null;
 }
 
 /**
@@ -142,7 +191,12 @@ export function exitClass(code: number): string {
  * Compose a failure message for a non-recoverable CLI exit (1/2/4). Prefers the
  * structured error's message, falling back to the last non-empty stderr line.
  */
-export function failureMessage(exitCode: number, stderr: string): string {
+export function failureMessage(
+  exitCode: number,
+  stderr: string,
+  signal: NodeJS.Signals | null = null,
+): string {
+  if (signal !== null) return `cardanowall attest was stopped by ${signal}`;
   const structured = parseCliError(stderr);
   if (structured !== null) return `${exitClass(exitCode)}: ${structured.message}`;
   const tail = stderr
@@ -156,7 +210,7 @@ export function failureMessage(exitCode: number, stderr: string): string {
 /** Map a parsed summary + receipt to the action's output surface. */
 export function buildOutputs(
   summary: AttestSummary,
-  receipt: AttestReceipt | null,
+  receipt: AttestReceipt,
   config: Config,
 ): ActionOutputs {
   const tx = summary.tx_hash ?? '';
@@ -170,9 +224,12 @@ export function buildOutputs(
     status: summary.status,
     'price-usd':
       summary.price_usd_micros === undefined ? '' : microsToUsd(summary.price_usd_micros),
-    'balance-usd': microsToUsd(summary.balance_after_usd_micros),
+    'balance-usd':
+      summary.balance_after_usd_micros === undefined
+        ? ''
+        : microsToUsd(summary.balance_after_usd_micros),
     replayed: String(summary.replayed),
-    signer: receipt?.signer_ed25519 ?? '',
+    signer: receipt.signer_ed25519 ?? '',
     'verify-url': verifyUrl(config.verifyBase, tx || null),
     'explorer-url': explorerUrl(config.network, tx || null),
     'receipt-path': config.receiptOut,
@@ -180,21 +237,16 @@ export function buildOutputs(
     'certificates-dir': certificatesWritten > 0 ? config.certificatesDir : '',
     'wait-target': summary.wait_target,
     'wait-reached': String(summary.wait_reached),
-    'timed-out': String(!summary.wait_reached),
+    'timed-out': String(receipt.wait?.timed_out === true),
   };
-}
-
-/** Whether the run timed out (pending, CLI exit 3). */
-export function isPending(summary: AttestSummary, exitCode: number): boolean {
-  return exitCode === 3 || summary.wait_reached === false;
 }
 
 /**
  * Cross-check the receipt file against the stdout summary. The action always
- * writes a receipt, so on a success/pending exit it must exist and agree with
- * the summary on the record id, transaction hash, and wait state; a mismatch
- * means our own outputs are internally inconsistent. Returns an error message,
- * or null when the receipt is consistent.
+ * asks for a receipt, so whenever a record was published it must exist and agree
+ * with the summary on the record id, transaction hash, and wait state; a
+ * mismatch means our own outputs are internally inconsistent. Returns an error
+ * message, or null when the receipt is consistent.
  */
 export function crossCheckReceipt(summary: AttestSummary, receipt: AttestReceipt): string | null {
   if (receipt.poe_id !== summary.id) {
@@ -207,6 +259,10 @@ export function crossCheckReceipt(summary: AttestSummary, receipt: AttestReceipt
   }
   if (receipt.wait?.reached !== summary.wait_reached) {
     return `receipt wait.reached (${String(receipt.wait?.reached)}) does not match the summary wait_reached (${String(summary.wait_reached)})`;
+  }
+  const signer = receipt.signer_ed25519;
+  if (signer !== undefined && !(typeof signer === 'string' && HEX64.test(signer))) {
+    return 'receipt signer_ed25519 is not a 64-hex public key';
   }
   return null;
 }

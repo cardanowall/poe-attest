@@ -15,6 +15,7 @@ export type Mode = 'paths' | 'commits' | 'leaves';
 export type Publish = 'full-tree' | 'root';
 export type WaitTarget = 'confirmed' | 'submitted';
 export type UploadArtifact = 'auto' | 'true' | 'false';
+export type HashAlg = 'sha2-256' | 'blake2b-256';
 
 /** An explicit SHA-256 pin supplied for a non-default `cli-version`. */
 export type CliSha256Override =
@@ -33,6 +34,8 @@ export interface RawInputs {
   paths: string;
   commits: string;
   leaves: string;
+  hashAlg: string;
+  uris: string;
   publish: string;
   anchorManifest: string;
   manifestOut: string;
@@ -41,7 +44,6 @@ export interface RawInputs {
   timeout: string;
   maxUsd: string;
   supersedes: string;
-  idempotencyKey: string;
   certificates: string;
   network: string;
   receiptOut: string;
@@ -67,6 +69,8 @@ export interface Config {
   paths: string[];
   commits: string;
   leaves: string[];
+  hashAlgs: HashAlg[];
+  uris: string[];
   publish: Publish;
   anchorManifest: boolean;
   seed: string | null;
@@ -74,7 +78,6 @@ export interface Config {
   timeout: number;
   maxUsd: string | null;
   supersedes: string | null;
-  idempotencyKey: string;
   certificates: boolean;
   network: Network;
   workingDirectory: string;
@@ -82,7 +85,8 @@ export interface Config {
   manifestOut: string;
   certificatesDir: string;
   uploadArtifact: UploadArtifact;
-  artifactName: string;
+  /** Null when the name is derived from the record id. */
+  artifactName: string | null;
   attachToRelease: boolean;
   releaseTag: string | null;
   overwriteReleaseAssets: boolean;
@@ -95,7 +99,9 @@ export interface Config {
 }
 
 const HEX64 = /^[0-9a-f]{64}$/;
-const MAX_USD = /^\$?(\d+\.?\d*|\.\d+)$/;
+// Six fraction digits are the gateway's resolution; the CLI refuses more.
+const MAX_USD = /^\$?(\d+(\.\d{0,6})?|\.\d{1,6})$/;
+const CLI_VERSION = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 
 /** Split a multiline input into trimmed, non-empty lines (CRLF-tolerant). */
 export function parseMultiline(raw: string): string[] {
@@ -234,12 +240,7 @@ function parseHttpUrl(name: string, value: string): string {
 /** Whether a URL host is a loopback address (dev-gateway http is allowed only here). */
 function isLoopbackHost(host: string): boolean {
   const bare = host.replace(/^\[/, '').replace(/\]$/, '').toLowerCase();
-  return (
-    bare === 'localhost' ||
-    bare === '::1' ||
-    bare === '0.0.0.0' ||
-    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare)
-  );
+  return bare === 'localhost' || bare === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(bare);
 }
 
 /**
@@ -279,6 +280,13 @@ export function resolveConfig(raw: RawInputs, baseCwd: string = process.cwd()): 
 
   for (const leaf of leaves) assertHex64(leaf.toLowerCase(), 'leaves');
   const normalizedLeaves = leaves.map((leaf) => leaf.toLowerCase());
+
+  // Whether the record is a single item is known only after the globs and the
+  // commit range are expanded, so the CLI decides if these two apply.
+  const hashAlgs = parseMultiline(raw.hashAlg).map((alg) =>
+    parseEnum<HashAlg>('hash-alg', alg, ['sha2-256', 'blake2b-256']),
+  );
+  const uris = parseMultiline(raw.uris);
 
   const publish = resolveEnum<Publish>('publish', raw.publish, ['full-tree', 'root'], 'full-tree');
   const wait = resolveEnum<WaitTarget>('wait', raw.wait, ['confirmed', 'submitted'], 'confirmed');
@@ -336,8 +344,6 @@ export function resolveConfig(raw: RawInputs, baseCwd: string = process.cwd()): 
     supersedes = supersedesRaw;
   }
 
-  const idempotencyKey = raw.idempotencyKey.trim() === '' ? 'auto' : raw.idempotencyKey.trim();
-
   const cliPathRaw = raw.cliPath.trim();
   const cliVersionRaw = raw.cliVersion.trim();
   const cliSha256 = parseCliSha256(raw.cliSha256);
@@ -345,6 +351,9 @@ export function resolveConfig(raw: RawInputs, baseCwd: string = process.cwd()): 
     throw new Error(
       'cli-path and cli-version are mutually exclusive, cli-path uses a preinstalled binary',
     );
+  }
+  if (cliVersionRaw !== '' && !CLI_VERSION.test(cliVersionRaw)) {
+    throw new Error(`cli-version: expected a version like '1.2.3', got '${cliVersionRaw}'`);
   }
 
   const workingDirectory = path.resolve(baseCwd, raw.workingDirectory.trim() || '.');
@@ -359,6 +368,8 @@ export function resolveConfig(raw: RawInputs, baseCwd: string = process.cwd()): 
     paths,
     commits,
     leaves: normalizedLeaves,
+    hashAlgs,
+    uris,
     publish,
     anchorManifest,
     seed: raw.seed === '' ? null : raw.seed,
@@ -366,7 +377,6 @@ export function resolveConfig(raw: RawInputs, baseCwd: string = process.cwd()): 
     timeout,
     maxUsd,
     supersedes,
-    idempotencyKey,
     certificates,
     network,
     workingDirectory,
@@ -374,7 +384,7 @@ export function resolveConfig(raw: RawInputs, baseCwd: string = process.cwd()): 
     manifestOut,
     certificatesDir,
     uploadArtifact,
-    artifactName: raw.artifactName.trim() || 'poe-attest',
+    artifactName: raw.artifactName.trim() || null,
     attachToRelease,
     releaseTag: raw.releaseTag.trim() === '' ? null : raw.releaseTag.trim(),
     overwriteReleaseAssets,
@@ -397,6 +407,8 @@ export function readInputs(): Config {
   if (apiKey !== '') core.setSecret(apiKey);
   const seed = core.getInput('seed');
   if (seed !== '') core.setSecret(seed);
+  const githubToken = core.getInput('github-token');
+  if (githubToken !== '') core.setSecret(githubToken);
 
   const raw: RawInputs = {
     gatewayUrl: core.getInput('gateway-url', { required: true }),
@@ -404,6 +416,8 @@ export function readInputs(): Config {
     paths: core.getInput('paths'),
     commits: core.getInput('commits'),
     leaves: core.getInput('leaves'),
+    hashAlg: core.getInput('hash-alg'),
+    uris: core.getInput('uris'),
     publish: core.getInput('publish'),
     anchorManifest: core.getInput('anchor-manifest'),
     manifestOut: core.getInput('manifest-out'),
@@ -412,7 +426,6 @@ export function readInputs(): Config {
     timeout: core.getInput('timeout'),
     maxUsd: core.getInput('max-usd'),
     supersedes: core.getInput('supersedes'),
-    idempotencyKey: core.getInput('idempotency-key'),
     certificates: core.getInput('certificates'),
     network: core.getInput('network'),
     receiptOut: core.getInput('receipt-out'),
@@ -421,7 +434,7 @@ export function readInputs(): Config {
     attachToRelease: core.getInput('attach-to-release'),
     releaseTag: core.getInput('release-tag'),
     overwriteReleaseAssets: core.getInput('overwrite-release-assets'),
-    githubToken: core.getInput('github-token'),
+    githubToken,
     verifyBase: core.getInput('verify-base'),
     cliVersion: core.getInput('cli-version'),
     cliSha256: core.getInput('cli-sha256'),

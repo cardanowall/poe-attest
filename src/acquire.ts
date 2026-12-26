@@ -14,15 +14,16 @@ import { assertSha256, parseSha256Sums, sha256File } from './hash';
 import type { CliSha256Override, Config } from './inputs';
 import {
   archiveName,
-  archiveStem,
   archiveUrl,
   binaryName,
   binaryPathInExtract,
   isWindows,
+  resolveTarget,
   sha256sumsUrl,
   type Target,
 } from './platform';
 import { CLI_PINS, DEFAULT_CLI_VERSION } from './pins';
+import { errorMessage } from './util';
 
 const TOOL_NAME = 'cardanowall';
 
@@ -65,6 +66,15 @@ export function resolveOverrideSha(
   return digest;
 }
 
+/** The digest of a file, or null when it cannot be read. */
+async function digestIfReadable(filePath: string): Promise<string | null> {
+  try {
+    return await sha256File(filePath);
+  } catch {
+    return null;
+  }
+}
+
 function binaryInDir(dir: string, target: Target): string {
   return path.join(dir, binaryName(target));
 }
@@ -79,8 +89,8 @@ async function ensureExecutable(binaryPath: string): Promise<void> {
 
 /**
  * Reuse a cross-run tool-cache entry only if its binary re-verifies against the
- * trusted pin. A mismatch evicts the entry. Returns null to fall through to a
- * fresh download.
+ * trusted pin. Any other entry, one that lost its binary included, is evicted.
+ * Returns null to fall through to a fresh download.
  */
 async function useCachedIfValid(
   toolCache: ToolCache,
@@ -91,7 +101,7 @@ async function useCachedIfValid(
   const cachedDir = toolCache.find(TOOL_NAME, version, target);
   if (cachedDir === '') return null;
   const cachedBinary = binaryInDir(cachedDir, target);
-  if ((await sha256File(cachedBinary)) === pinnedBinary) {
+  if ((await digestIfReadable(cachedBinary)) === pinnedBinary) {
     await ensureExecutable(cachedBinary);
     core.info(
       `Using cached cardanowall ${version} (${target}); re-verified binary SHA-256 (${pinnedBinary}).`,
@@ -104,35 +114,50 @@ async function useCachedIfValid(
 }
 
 /**
- * Populate the tool-cache and return the cached binary, re-verified against the
- * pin. If another job populated the cache first (a self-hosted race), reuse and
- * re-verify that copy instead of failing.
+ * Put the verified binary into the tool-cache for later runs and return the copy
+ * to spawn. The cache only saves a download: when it cannot be written, or holds
+ * something else because another job on the same runner populated it first, this
+ * run uses the binary it has just verified.
  */
-async function cacheAndVerify(
+async function cacheVerified(
   toolCache: ToolCache,
-  stemDir: string,
+  verifiedBinary: string,
   version: string,
   target: Target,
   pinnedBinary: string,
 ): Promise<string> {
-  let cachedRoot: string;
   try {
-    cachedRoot = await toolCache.cacheDir(stemDir, TOOL_NAME, version, target);
+    const cachedRoot = await toolCache.cacheDir(
+      path.dirname(verifiedBinary),
+      TOOL_NAME,
+      version,
+      target,
+    );
+    const cachedBinary = binaryInDir(cachedRoot, target);
+    if ((await digestIfReadable(cachedBinary)) === pinnedBinary) return cachedBinary;
+    core.warning(`The tool cache returned a different cardanowall ${version}; not using it.`);
   } catch (error) {
-    const found = toolCache.find(TOOL_NAME, version, target);
-    if (found === '') throw error;
-    cachedRoot = found;
+    core.warning(`Could not cache cardanowall ${version}: ${errorMessage(error)}`);
   }
-  const cachedBinary = binaryInDir(cachedRoot, target);
-  assertSha256(
-    await sha256File(cachedBinary),
-    pinnedBinary,
-    `cardanowall ${version} binary (cached)`,
-  );
-  return cachedBinary;
+  return verifiedBinary;
 }
 
-async function acquirePreinstalled(cliPath: string, override: string | null): Promise<string> {
+/**
+ * Check and return a preinstalled binary. Only a per-target `cli-sha256` map
+ * needs to know the platform, so a platform without a released binary can still
+ * bring its own.
+ */
+async function acquirePreinstalled(
+  cliPath: string,
+  cliSha256: CliSha256Override | null,
+  platformTarget: () => Target,
+): Promise<string> {
+  const override =
+    cliSha256?.kind === 'single'
+      ? cliSha256.sha256
+      : cliSha256 === null
+        ? null
+        : resolveOverrideSha(cliSha256, platformTarget());
   try {
     await fs.access(cliPath);
   } catch {
@@ -210,19 +235,21 @@ export async function resolveExpectedArchive(
 
 /**
  * Return an absolute path to a cardanowall binary whose digest is verified.
- * `toolCache` is injectable so the orchestration can be exercised without the
- * network; production callers pass nothing.
+ * `toolCache` and `platformTarget` are injectable so the orchestration can be
+ * exercised without the network and for any platform; production callers pass
+ * neither.
  */
 export async function acquireCli(
   config: Config,
-  target: Target,
   toolCache: ToolCache = defaultToolCache,
+  platformTarget: () => Target = resolveTarget,
 ): Promise<string> {
-  const override = resolveOverrideSha(config.cliSha256, target);
   if (config.cliPath !== null) {
-    return acquirePreinstalled(config.cliPath, override);
+    return acquirePreinstalled(config.cliPath, config.cliSha256, platformTarget);
   }
 
+  const target = platformTarget();
+  const override = resolveOverrideSha(config.cliSha256, target);
   const version = config.cliVersion ?? DEFAULT_CLI_VERSION;
   const isDefault = version === DEFAULT_CLI_VERSION;
   const pin = isDefault ? CLI_PINS[target] : undefined;
@@ -266,11 +293,10 @@ export async function acquireCli(
   if (pinnedBinary !== null) {
     assertSha256(extractedDigest, pinnedBinary, `cardanowall ${version} binary`);
     core.info(`Verified extracted binary SHA-256 (${extractedDigest}).`);
-    const stemDir = path.join(extractDir, archiveStem(version, target));
-    const cachedBinary = await cacheAndVerify(toolCache, stemDir, version, target, pinnedBinary);
-    await ensureExecutable(cachedBinary);
+    const binary = await cacheVerified(toolCache, extractedBinary, version, target, pinnedBinary);
+    await ensureExecutable(binary);
     core.info(`cardanowall ${version} (${target}) ready.`);
-    return cachedBinary;
+    return binary;
   }
 
   // Non-default: the archive was SHA256SUMS-verified, so the extracted binary is

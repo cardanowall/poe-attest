@@ -11,6 +11,8 @@ export interface SpawnResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** The signal that ended the process, when one did. */
+  signal: NodeJS.Signals | null;
 }
 
 /** Options for a single spawn. */
@@ -36,6 +38,9 @@ export type SpawnFn = (
 export function buildArgs(config: Config): string[] {
   const args: string[] = ['attest', '--json', '--no-color', '--base-url', config.gatewayUrl];
 
+  for (const hashAlg of config.hashAlgs) args.push('--hash-alg', hashAlg);
+  for (const uri of config.uris) args.push('--uri', uri);
+
   switch (config.mode) {
     case 'paths':
       for (const glob of config.paths) args.push('--paths', glob);
@@ -53,7 +58,6 @@ export function buildArgs(config: Config): string[] {
   args.push('--publish', config.publish);
   args.push('--wait', config.wait);
   args.push('--timeout', String(config.timeout));
-  args.push('--idempotency-key', config.idempotencyKey);
   args.push('--network', config.network);
   args.push('--receipt-out', config.receiptOut);
 
@@ -66,19 +70,60 @@ export function buildArgs(config: Config): string[] {
 }
 
 /**
- * Compose the child environment explicitly. Every `CARDANOWALL_*` variable is
- * stripped from the inherited environment first, a dirty self-hosted runner
- * must never inject a base URL, API key, seed, or gateway profile behind the
- * user's back, then exactly the API key is set. The base URL is passed via argv
- * and the seed via stdin, so neither appears here.
+ * The variables the CLI and the `git` it starts need from the runner: where to
+ * find programs, homes and temporary files, the locale, the proxy, the trusted
+ * certificates, and which repository and configuration git reads.
+ */
+const INHERITED_VARIABLES: ReadonlySet<string> = new Set([
+  'PATH',
+  'PATHEXT',
+  'COMSPEC',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'WINDIR',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'USERPROFILE',
+  'XDG_CONFIG_HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LANGUAGE',
+  'TZ',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+]);
+
+/**
+ * Compose the child environment from an allowlist. The step's own environment
+ * holds the inputs (`INPUT_SEED`, `INPUT_GITHUB-TOKEN`), the runner's tokens and
+ * whatever secrets the workflow sets for other steps; a list of names to remove
+ * could never be complete. The API key is the one secret added. The base URL
+ * travels on argv and the seed on stdin.
  */
 export function buildChildEnv(baseEnv: NodeJS.ProcessEnv, apiKey: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
-    // Case-insensitive: Windows environment variable names are not case-sensitive,
-    // so a dirty `cardanowall_seed` must be stripped just like `CARDANOWALL_SEED`.
-    if (key.toUpperCase().startsWith('CARDANOWALL_')) continue;
-    if (value !== undefined) env[key] = value;
+    // Windows spells `Path`, and proxies are commonly lowercase.
+    const name = key.toUpperCase();
+    if (value !== undefined && (INHERITED_VARIABLES.has(name) || name.startsWith('LC_'))) {
+      env[key] = value;
+    }
   }
   env['CARDANOWALL_API_KEY'] = apiKey;
   return env;
@@ -110,8 +155,8 @@ export const spawnCli: SpawnFn = (binPath, args, options) =>
     });
 
     child.on('error', reject);
-    child.on('close', (code) => {
-      resolve({ exitCode: code ?? 1, stdout, stderr });
+    child.on('close', (code, signal) => {
+      resolve({ exitCode: code ?? 1, stdout, stderr, signal });
     });
 
     if (child.stdin) {

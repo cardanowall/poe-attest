@@ -32,7 +32,8 @@ describe('microsToUsd', () => {
     expect(microsToUsd('-2500000')).toBe('-2.50');
   });
 
-  it('returns a non-integer payload unchanged', () => {
-    expect(microsToUsd('n/a')).toBe('n/a');
+  it('refuses anything but an integer', () => {
+    expect(() => microsToUsd('$(id)')).toThrow();
+    expect(() => microsToUsd('1.5')).toThrow();
   });
 });

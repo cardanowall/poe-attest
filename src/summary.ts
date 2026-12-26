@@ -3,14 +3,13 @@
 
 import * as core from '@actions/core';
 
-import type { ActionOutputs, AttestReceipt, AttestSummary } from './outcome';
+import type { ActionOutputs, AttestSummary } from './outcome';
 import { arweaveHttpUrl } from './urls';
 
 export interface SummaryInput {
+  kind: 'success' | 'pending' | 'failure';
   summary: AttestSummary;
-  receipt: AttestReceipt | null;
   outputs: ActionOutputs;
-  pending: boolean;
 }
 
 function shortHex(hex: string): string {
@@ -19,14 +18,19 @@ function shortHex(hex: string): string {
 
 /** Render the step-summary markdown for an attest outcome. */
 export function buildSummaryMarkdown(input: SummaryInput): string {
-  const { summary, outputs, pending } = input;
+  const { summary, outputs, kind } = input;
   const lines: string[] = ['### Label 309 Proof of Existence', ''];
 
-  if (pending) {
+  if (kind === 'pending') {
     lines.push(
       '> [!WARNING]',
-      '> **Pending**, the wait timed out client-side, but the publish continues on the gateway.',
-      `> Re-check later with record id \`${outputs['record-id']}\`.`,
+      `> **Pending**: the record is published and the gateway keeps working on it. Its id is \`${outputs['record-id']}\`.`,
+      '',
+    );
+  } else if (kind === 'failure') {
+    lines.push(
+      '> [!CAUTION]',
+      `> **The step failed after the record was submitted.** Its id is \`${outputs['record-id']}\`; the job log has the reason.`,
       '',
     );
   }
@@ -34,7 +38,7 @@ export function buildSummaryMarkdown(input: SummaryInput): string {
   const rows: [string, string][] = [];
   rows.push(['Record', `\`${outputs['record-id']}\``]);
   rows.push(['Mode', summary.mode]);
-  rows.push(['Status', pending ? `${outputs.status} (pending)` : outputs.status]);
+  rows.push(['Status', kind === 'pending' ? `${outputs.status} (pending)` : outputs.status]);
 
   if (outputs.root !== '') {
     rows.push(['Merkle root', `\`${shortHex(outputs.root)}\``]);
@@ -57,7 +61,9 @@ export function buildSummaryMarkdown(input: SummaryInput): string {
     'Price',
     outputs.replayed === 'true' ? 'replayed, nothing debited' : `$${outputs['price-usd']}`,
   ]);
-  rows.push(['Balance', `$${outputs['balance-usd']}`]);
+  if (outputs['balance-usd'] !== '') {
+    rows.push(['Balance', `$${outputs['balance-usd']}`]);
+  }
   if (outputs.signer !== '') {
     rows.push(['Signer', `\`${shortHex(outputs.signer)}\``]);
   }

@@ -5,7 +5,7 @@ blockchain as a [Label 309](https://github.com/cardanowall/label-309) Proof of
 Existence, directly from a GitHub workflow.
 
 The action hashes what you give it, publishes the digest on-chain under metadata
-label 309 through a gateway, and returns a transaction reference plus a signed
+label 309 through a gateway, and returns a transaction reference plus a JSON
 receipt. Anyone can later prove "this artifact existed on or before block time T"
 from the transaction alone, using a public explorer and the open-source verifier.
 No issuer identity, no vendor server, and no trust in this action are required at
@@ -83,17 +83,19 @@ files inside it, so it anchors nothing — end a recursive pattern with `/*` (fo
 example `dist/**/*.tar.gz`). Only regular files are hashed, and paths mode reads
 them **as they exist in the runner at run time**, so build or `actions/checkout`
 them into the workspace before this step. (Commits mode instead needs full git
-history — `fetch-depth: 0` — as shown below.)
+history, `fetch-depth: 0`, as shown below; a shallow checkout is refused.)
 
 ## Inputs
 
 | Input                      | Default                   | Description                                                                                                                                                           |
 | -------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `gateway-url`              | (required)                | Data-plane base URL of ANY Label 309 gateway, hosted or self-hosted, including the version segment (`https://cardanowall.com/api/v1` is just an example).             |
-| `api-key`                  | (required)                | Gateway API key (a prepaid, publish-only billing credential). Store as an encrypted secret.                                                                           |
+| `api-key`                  | (required)                | Gateway API key with the scopes `poe:create` and `poe:read`. Store as an encrypted secret. See Security.                                                              |
 | `paths`                    |                           | Files to anchor, one path or glob per line.                                                                                                                           |
 | `commits`                  |                           | A git rev-list range (e.g. `v1.0..v1.1`, `HEAD`). Needs `fetch-depth: 0`.                                                                                             |
 | `leaves`                   |                           | Precomputed 64-hex digests, one per line.                                                                                                                             |
+| `hash-alg`                 | `sha2-256`                | For a one-leaf record: `sha2-256`, `blake2b-256`, or both, one per line. For a single precomputed digest, the algorithm that produced it.                             |
+| `uris`                     |                           | For a one-leaf record: `ar://` or `ipfs://` URIs where the content is already stored, one per line.                                                                   |
 | `publish`                  | `full-tree`               | Merkle publish mode: `full-tree` (upload the leaf list, bind its `ar://` URI) or `root` (root + count only).                                                          |
 | `anchor-manifest`          | `false`                   | Append SHA-256(manifest) as a final leaf (paths mode).                                                                                                                |
 | `manifest-out`             | `poe-manifest.json`       | Where the deterministic manifest is written (paths mode).                                                                                                             |
@@ -103,15 +105,14 @@ history — `fetch-depth: 0` — as shown below.)
 | `fail-on-timeout`          | `false`                   | Fail the step (instead of warning) when the wait times out.                                                                                                           |
 | `max-usd`                  |                           | Refuse to publish if the quote exceeds this USD amount (e.g. `1.50`), before any upload; re-checked against a fresh quote if the first expires mid-run (FX can move). |
 | `supersedes`               |                           | 64-hex tx hash of an earlier record this one replaces.                                                                                                                |
-| `idempotency-key`          | `auto`                    | `auto` relies on the gateway's byte-identical dedup; any other value is sent verbatim.                                                                                |
 | `certificates`             | `false`                   | Write one inclusion certificate per leaf (Merkle records). Requires `wait: confirmed`.                                                                                |
 | `network`                  | `mainnet`                 | `mainnet` or `preprod`. Must agree with `gateway-url`.                                                                                                                |
 | `receipt-out`              | `poe-receipt.json`        | Where the JSON receipt is written.                                                                                                                                    |
 | `upload-artifact`          | `auto`                    | Upload receipt/manifest/certificates as an artifact: `auto` (true on github.com), `true`, `false`.                                                                    |
-| `artifact-name`            | `poe-attest`              | Name of the uploaded artifact.                                                                                                                                        |
-| `attach-to-release`        | `false`                   | Attach the receipt/manifest/certificates to a release. Requires `contents: write`.                                                                                    |
+| `artifact-name`            | `poe-attest-<record id>`  | Name of the uploaded artifact. The default stays unique across the jobs of a matrix.                                                                                  |
+| `attach-to-release`        | `false`                   | Attach the receipt/manifest/certificates to a release, each named `<record id>-<file name>`. Requires `contents: write`.                                              |
 | `release-tag`              |                           | Explicit release tag; defaults to the release event, then a pushed tag.                                                                                               |
-| `overwrite-release-assets` | `true`                    | Replace a same-named release asset instead of failing it.                                                                                                             |
+| `overwrite-release-assets` | `true`                    | Replace the assets an earlier run attached for the same record; `false` keeps them and warns.                                                                         |
 | `github-token`             | `${{ github.token }}`     | Token for release attachment (`contents: write`).                                                                                                                     |
 | `verify-base`              | `https://cardanowall.com` | Base URL for the `verify-url` output.                                                                                                                                 |
 | `working-directory`        | `.`                       | Directory the CLI runs in; globs and git resolve against it.                                                                                                          |
@@ -130,7 +131,7 @@ history — `fetch-depth: 0` — as shown below.)
 | `record-id`        | Gateway PoE id for the record.                                        |
 | `status`           | Lifecycle status at exit (e.g. `confirmed`, `confirming`).            |
 | `price-usd`        | Quoted price in USD (empty on a replayed run).                        |
-| `balance-usd`      | Account balance in USD after this publish.                            |
+| `balance-usd`      | Balance in USD after this publish (empty for a record failed before). |
 | `replayed`         | `true` when the gateway deduplicated a byte-identical prior publish.  |
 | `signer`           | ed25519 public key (hex) that signed the record, or empty.            |
 | `verify-url`       | Label 309 verifier deep link for the transaction.                     |
@@ -141,6 +142,7 @@ history — `fetch-depth: 0` — as shown below.)
 | `wait-target`      | The lifecycle target that was waited for.                             |
 | `wait-reached`     | `true` when the wait target was reached before the timeout.           |
 | `timed-out`        | `true` when the wait timed out (the publish continues server-side).   |
+| `artifact-name`    | Name of the uploaded workflow artifact, or empty when none was.       |
 
 ## Recipes
 
@@ -220,8 +222,14 @@ the same job:
     gateway-url: https://cardanowall.com/api/v1
     api-key: ${{ secrets.CARDANOWALL_API_KEY }}
     paths: dist/**/*.tar.gz
-- run: echo "Anchored in ${{ steps.anchor.outputs.tx }} — ${{ steps.anchor.outputs.verify-url }}"
+- env:
+    TX: ${{ steps.anchor.outputs.tx }}
+    VERIFY_URL: ${{ steps.anchor.outputs.verify-url }}
+  run: echo "Anchored in $TX, verify at $VERIFY_URL"
 ```
+
+Pass outputs to a script through `env`, as above, rather than writing
+`${{ ... }}` inside `run`: an environment value is never parsed as shell code.
 
 To use them in a **separate** job, surface them as job outputs and `needs:` the
 job:
@@ -245,7 +253,9 @@ jobs:
     needs: attest
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Anchored in ${{ needs.attest.outputs.tx }}"
+      - env:
+          TX: ${{ needs.attest.outputs.tx }}
+        run: echo "Anchored in $TX"
 ```
 
 ### Signed stream with a dedicated CI identity
@@ -286,6 +296,12 @@ and by default **succeeds** with a warning so a slow chain never fails your
 build. Re-check later with the `record-id`. Set `fail-on-timeout: true` to make a
 timeout fail the step instead.
 
+Running the same step again over the same files is safe: the gateway recognizes a
+record it already has, returns it (`replayed: true`), and charges nothing.
+
+If something goes wrong after the record was submitted, the step fails, but the
+outputs, the summary, and the artifact still carry the record id and the receipt.
+
 ## Pinning the CLI
 
 The action embeds a pinned `cardanowall` CLI release and verifies both the
@@ -318,10 +334,12 @@ Windows x64.
   events you control.
 - **Least privilege.** The default job needs only `permissions: contents: read`.
   Add `contents: write` only when using `attach-to-release`.
-- **The `api-key` is a prepaid, publish-only billing credential.** It cannot read
-  your account, move funds, or sign as you. Store it as an encrypted secret;
-  it is masked in logs and passed to the CLI via the environment only, never on
-  the command line. Rotate or revoke it at any time.
+- **Give the `api-key` two scopes and no more:** `poe:create` to quote, upload, and
+  publish, and `poe:read` to follow the record until it is confirmed. Such a key
+  spends the account's prepaid balance, so store it as an encrypted secret and cap
+  a run with `max-usd`. It cannot sign as you. The action masks it in logs and
+  passes it to the CLI via the environment only, never on the command line. Rotate
+  or revoke it at any time.
 - **The gateway must be reached over https.** The API key is sent to
   `gateway-url`, so plain `http://` is rejected except for loopback hosts
   (`localhost`, `127.0.0.0/8`, `[::1]`) used by local dev gateways.
@@ -330,14 +348,19 @@ Windows x64.
   real files; a symlink planted in the workspace is never followed, so it cannot
   exfiltrate an arbitrary file. The certificates directory is recreated empty
   before each run so no stale entry is attached.
+- **What the published files say.** On a public repository anyone can read
+  artifacts and release assets. The receipt names the gateway and the price paid;
+  the manifest lists file names, sizes, and digests. Set `upload-artifact: false`
+  and leave `attach-to-release` off to keep them private.
 - **Seed hygiene.** A `seed` is an identity signing key. Use a dedicated,
   disposable CI identity stored in an environment-protected secret, never a
   personal seed. It is masked and passed to the CLI via stdin only.
 - **No secret ever reaches the gateway.** Hashing and signing happen locally in
   the CLI; only the resulting record and public data are published.
-- The action strips every inherited `CARDANOWALL_*` environment variable before
-  spawning the CLI, so a shared runner cannot inject a different gateway, key, or
-  seed behind your back.
+- The CLI, and the `git` it runs, start with a short list of environment variables
+  (paths, locale, proxy, certificates) plus the API key. Tokens and secrets that
+  belong to the workflow or to other steps are not passed on, and a shared runner
+  cannot inject a different gateway, key, or seed behind your back.
 
 ## GitHub Enterprise Server and self-hosted runners
 
@@ -359,7 +382,16 @@ Windows x64.
 The transaction and receipt are all a verifier needs. To verify independently:
 
 ```bash
-cardanowall verify <tx> --file <artifact>   # from crates.io: cardanowall-cli
+# `cardanowall` is the crate cardanowall-cli on crates.io.
+
+# One artifact: the record carries its SHA-256. Compare the two digests.
+cardanowall verify <tx>
+shasum -a 256 <artifact>
+
+# Two or more artifacts: the record carries a Merkle root, and each artifact
+# has an inclusion certificate whose leaf is its SHA-256.
+cardanowall certificate verify <certificate>.json
+shasum -a 256 <artifact>
 ```
 
 ## License

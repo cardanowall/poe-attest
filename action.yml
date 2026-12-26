@@ -21,9 +21,10 @@ inputs:
     required: true
   api-key:
     description: >-
-      Opaque gateway API key (a prepaid, publish-only billing credential). Store
-      it as an encrypted secret; it is masked in logs and passed to the CLI only
-      via the environment, never on the command line.
+      Gateway API key with the scopes poe:create (quote, upload, publish) and
+      poe:read (follow the published record). It spends the account's prepaid
+      balance. Store it as an encrypted secret; it is masked in logs and passed to
+      the CLI only via the environment, never on the command line.
     required: true
 
   paths:
@@ -47,6 +48,21 @@ inputs:
     description: >-
       Precomputed 64-hex digests to anchor, one per line (e.g. OCI image digests).
       Set exactly one of paths / commits / leaves.
+    required: false
+    default: ''
+
+  hash-alg:
+    description: >-
+      Hash algorithms for a record with one leaf, one per line: "sha2-256",
+      "blake2b-256", or both to record two digests of the same content. For a
+      single precomputed digest it names the algorithm that produced it. Merkle
+      records use sha2-256 only. Defaults to sha2-256.
+    required: false
+    default: ''
+  uris:
+    description: >-
+      Where the content of a one-leaf record is already stored: ar:// or ipfs://
+      URIs to include in the record, one per line.
     required: false
     default: ''
 
@@ -106,13 +122,6 @@ inputs:
     description: The 64-hex Cardano transaction hash of an earlier record this one replaces.
     required: false
     default: ''
-  idempotency-key:
-    description: >-
-      Idempotency key. "auto" (default) relies on the gateway's byte-identical
-      request dedup; any other value is sent verbatim under the strict key
-      contract.
-    required: false
-    default: auto
 
   certificates:
     description: >-
@@ -141,14 +150,17 @@ inputs:
     required: false
     default: auto
   artifact-name:
-    description: Name of the uploaded artifact.
+    description: >-
+      Name of the uploaded artifact. Defaults to "poe-attest-<record id>", which
+      stays unique when several jobs of one run anchor something. The artifact-name
+      output has the name that was used.
     required: false
-    default: poe-attest
+    default: ''
 
   attach-to-release:
     description: >-
-      Attach the receipt/manifest/certificates to a GitHub release as assets.
-      Requires the contents:write permission.
+      Attach the receipt/manifest/certificates to a GitHub release as assets, each
+      named "<record id>-<file name>". Requires the contents:write permission.
     required: false
     default: 'false'
   release-tag:
@@ -158,7 +170,9 @@ inputs:
     required: false
     default: ''
   overwrite-release-assets:
-    description: Replace an existing release asset of the same name instead of failing it.
+    description: >-
+      Replace the assets an earlier run attached for the same record; "false" keeps
+      them and warns.
     required: false
     default: 'true'
   github-token:
@@ -218,7 +232,7 @@ outputs:
   price-usd:
     description: The quoted price in USD (empty on a replayed run).
   balance-usd:
-    description: The account balance in USD after this publish.
+    description: The account balance in USD after this publish (empty when the record had already failed before).
   replayed:
     description: Whether the gateway deduplicated a byte-identical prior publish (true/false).
   signer:
@@ -239,6 +253,8 @@ outputs:
     description: Whether the wait target was reached before the timeout (true/false).
   timed-out:
     description: Whether the wait timed out; the publish continues server-side (true/false).
+  artifact-name:
+    description: Name of the workflow artifact that was uploaded (empty when none was).
 
 runs:
   using: node24

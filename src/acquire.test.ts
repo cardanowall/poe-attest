@@ -3,10 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { acquireCli, resolveExpectedArchive, resolveOverrideSha, type ToolCache } from './acquire';
 import type { CliSha256Override, Config } from './inputs';
+import { CLI_PINS, DEFAULT_CLI_VERSION } from './pins';
 
 const AA = 'a'.repeat(64);
 const BB = 'b'.repeat(64);
@@ -175,10 +176,133 @@ describe('acquireCli non-default version fail-closed caching', () => {
       cliPath: null,
     } as unknown as Config;
 
-    const result = await acquireCli(config, target, toolCache);
+    const result = await acquireCli(config, toolCache, () => target);
 
     expect(result).toBe(genuineBinary);
     expect(readFileSync(result, 'utf8')).toBe('GENUINE-BINARY');
     expect(cacheDirSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('acquireCli default version', () => {
+  const target = 'x86_64-unknown-linux-musl';
+  const stem = `cardanowall-v${DEFAULT_CLI_VERSION}-${target}`;
+  const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+  const config = { cliVersion: null, cliSha256: null, cliPath: null } as unknown as Config;
+  const originalPin = { ...CLI_PINS[target] };
+
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'poe-attest-acquire-pin-'));
+    CLI_PINS[target] = { archiveSha256: sha256('ARCHIVE'), binarySha256: sha256('BINARY') };
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  });
+  afterEach(() => {
+    CLI_PINS[target] = originalPin;
+    vi.restoreAllMocks();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A runner whose tool cache holds `cached`: a binary, an empty entry, or nothing. */
+  function runner(cached: string | 'no-binary' | null, archive = 'ARCHIVE', binary = 'BINARY') {
+    const cacheEntry = join(dir, 'cache');
+    if (cached !== null) mkdirSync(cacheEntry);
+    if (cached !== null && cached !== 'no-binary') {
+      writeFileSync(join(cacheEntry, 'cardanowall'), cached);
+    }
+    const downloads: string[] = [];
+    const toolCache: ToolCache = {
+      find: () => (cached === null ? '' : cacheEntry),
+      downloadTool: async (url) => {
+        downloads.push(url);
+        const file = join(dir, 'download');
+        writeFileSync(file, archive);
+        return file;
+      },
+      extractTar: async () => {
+        mkdirSync(join(dir, 'extract', stem), { recursive: true });
+        writeFileSync(join(dir, 'extract', stem, 'cardanowall'), binary);
+        return join(dir, 'extract');
+      },
+      extractZip: async () => {
+        throw new Error('unexpected extractZip');
+      },
+      cacheDir: async (source) => {
+        mkdirSync(cacheEntry, { recursive: true });
+        writeFileSync(
+          join(cacheEntry, 'cardanowall'),
+          readFileSync(join(source, 'cardanowall'), 'utf8'),
+        );
+        return cacheEntry;
+      },
+    };
+    return { toolCache, downloads, acquire: () => acquireCli(config, toolCache, () => target) };
+  }
+
+  it('uses a cached binary that still has the pinned digest', async () => {
+    const { acquire, downloads } = runner('BINARY');
+    expect(readFileSync(await acquire(), 'utf8')).toBe('BINARY');
+    expect(downloads).toEqual([]);
+  });
+
+  it('downloads again when the cached binary is wrong or missing', async () => {
+    for (const cached of ['TAMPERED', 'no-binary']) {
+      rmSync(dir, { recursive: true, force: true });
+      mkdirSync(dir);
+      const { acquire, downloads } = runner(cached);
+      expect(readFileSync(await acquire(), 'utf8')).toBe('BINARY');
+      expect(downloads).toHaveLength(1);
+    }
+  });
+
+  it('runs the binary it verified when the cache cannot be written or returns another one', async () => {
+    const unwritable = runner(null);
+    unwritable.toolCache.cacheDir = async () => {
+      throw new Error('EACCES');
+    };
+    expect(readFileSync(await unwritable.acquire(), 'utf8')).toBe('BINARY');
+
+    const raced = runner(null);
+    raced.toolCache.cacheDir = async () => {
+      const other = join(dir, 'other');
+      mkdirSync(other);
+      writeFileSync(join(other, 'cardanowall'), 'TAMPERED');
+      return other;
+    };
+    expect(readFileSync(await raced.acquire(), 'utf8')).toBe('BINARY');
+  });
+
+  it('refuses an archive or a binary with another digest', async () => {
+    await expect(runner(null, 'OTHER').acquire()).rejects.toThrow(/archive/);
+    await expect(runner(null, 'ARCHIVE', 'OTHER').acquire()).rejects.toThrow(/binary/);
+  });
+});
+
+describe('acquireCli with a preinstalled binary', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'poe-attest-acquire-path-'));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const cliPath = join(dir, 'cardanowall');
+  writeFileSync(cliPath, 'BINARY');
+  const digest = createHash('sha256').update('BINARY').digest('hex');
+
+  const unsupported = () => {
+    throw new Error('unsupported runner platform');
+  };
+  function acquire(cliSha256: CliSha256Override | null) {
+    vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+    const config = { cliVersion: null, cliSha256, cliPath } as unknown as Config;
+    return acquireCli(config, stubToolCache(null), unsupported);
+  }
+
+  it('works on a platform without a released binary', async () => {
+    await expect(acquire(null)).resolves.toBe(cliPath);
+    await expect(acquire({ kind: 'single', sha256: digest })).resolves.toBe(cliPath);
+  });
+
+  it('refuses a binary that does not match its pin, or a pin it cannot match', async () => {
+    await expect(acquire({ kind: 'single', sha256: BB })).rejects.toThrow(/cli-path binary/);
+    await expect(
+      acquire({ kind: 'perTarget', byTarget: new Map([['x86_64-apple-darwin', digest]]) }),
+    ).rejects.toThrow(/unsupported runner platform/);
   });
 });

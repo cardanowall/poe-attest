@@ -1,5 +1,5 @@
 // Best-effort upload of the receipt, manifest, and inclusion certificates as a
-// workflow artifact. The anchor has already succeeded by the time this runs, so
+// workflow artifact. The record is already published by the time this runs, so
 // every failure here is a warning, never a step failure.
 
 import * as fs from 'node:fs/promises';
@@ -84,25 +84,50 @@ export async function collectArtifactFiles(
   return files;
 }
 
-/** Upload the receipt/manifest/certificates artifact; warn (never fail) on error. */
-export async function uploadArtifacts(config: Config, summary: AttestSummary): Promise<void> {
+/** The deepest directory that contains every one of the given absolute paths. */
+export function commonDirectory(files: readonly string[]): string {
+  const [first, ...rest] = files.map((file) => path.dirname(file).split(path.sep));
+  if (first === undefined) return path.sep;
+  let shared = first.length;
+  for (const segments of rest) {
+    let i = 0;
+    while (i < shared && segments[i] === first[i]) i++;
+    shared = i;
+  }
+  return first.slice(0, shared).join(path.sep) || path.sep;
+}
+
+/** The part of the artifact client the upload needs; injectable for tests. */
+export type ArtifactUploader = Pick<DefaultArtifactClient, 'uploadArtifact'>;
+
+/**
+ * Upload the receipt/manifest/certificates artifact and return its name, or null
+ * when nothing was uploaded; warn (never fail) on error. The default name carries
+ * the record id: artifact names are unique within a workflow run, and the legs of
+ * a matrix anchor different records.
+ */
+export async function uploadArtifacts(
+  config: Config,
+  summary: AttestSummary,
+  client: ArtifactUploader = new DefaultArtifactClient(),
+): Promise<string | null> {
   const decision = shouldUpload(config.uploadArtifact, process.env['GITHUB_SERVER_URL']);
   if (!decision.upload) {
     core.info(decision.reason);
-    return;
+    return null;
   }
+  const name = config.artifactName ?? `poe-attest-${summary.id}`;
   try {
     const files = await collectArtifactFiles(config, summary);
     if (files.length === 0) {
       core.warning('No receipt/manifest/certificate files were found to upload.');
-      return;
+      return null;
     }
-    const client = new DefaultArtifactClient();
-    const { id } = await client.uploadArtifact(config.artifactName, files, config.workingDirectory);
-    core.info(
-      `Uploaded artifact '${config.artifactName}' (${files.length} file(s), id ${id ?? 'unknown'}).`,
-    );
+    const { id } = await client.uploadArtifact(name, files, commonDirectory(files));
+    core.info(`Uploaded artifact '${name}' (${files.length} file(s), id ${id ?? 'unknown'}).`);
+    return name;
   } catch (error) {
-    core.warning(`Artifact upload failed (the anchor already succeeded): ${errorMessage(error)}`);
+    core.warning(`Artifact upload failed (the record is published): ${errorMessage(error)}`);
+    return null;
   }
 }

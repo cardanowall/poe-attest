@@ -4,6 +4,7 @@
 // the outcome mapping can be tested against a canned spawn result.
 
 import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 
 import * as core from '@actions/core';
 
@@ -15,15 +16,14 @@ import {
   buildOutputs,
   crossCheckReceipt,
   failureMessage,
-  isPending,
   parseSummary,
   type ActionOutputs,
   type AttestReceipt,
   type AttestSummary,
 } from './outcome';
-import { resolveTarget } from './platform';
 import { buildArgs, buildChildEnv, spawnCli, type SpawnFn, type SpawnResult } from './run-cli';
 import { writeStepSummary } from './summary';
+import { errorMessage } from './util';
 
 /** Dependencies the orchestrator injects; overridden in tests. */
 export interface RunDeps {
@@ -32,15 +32,19 @@ export interface RunDeps {
 
 const defaultDeps: RunDeps = { spawn: spawnCli };
 
+/** What a run published, whether or not the step succeeds. */
+export interface PublishedRecord {
+  summary: AttestSummary;
+  receipt: AttestReceipt;
+  outputs: ActionOutputs;
+}
+
 /** The interpreted result of one CLI run. */
 export type InterpretedOutcome =
-  | { kind: 'failure'; message: string }
-  | {
-      kind: 'success' | 'pending';
-      summary: AttestSummary;
-      receipt: AttestReceipt | null;
-      outputs: ActionOutputs;
-    };
+  | ({ kind: 'success' | 'pending' } & PublishedRecord)
+  // `published` is set when the record went out, and was paid for, before the
+  // failure: its id must reach the user although the step fails.
+  | { kind: 'failure'; message: string; published: PublishedRecord | null };
 
 async function readReceipt(receiptPath: string): Promise<AttestReceipt | null> {
   try {
@@ -51,85 +55,102 @@ async function readReceipt(receiptPath: string): Promise<AttestReceipt | null> {
 }
 
 /**
- * Interpret a spawn result. Exit 0 is success, exit 3 is pending (all outputs
- * still land, the receipt was fully written), and 1/2/4 are failures with no
- * summary. The receipt is read for the signer and the pending flag.
+ * Interpret a spawn result. Exit 0 is success and exit 3 is pending (the record
+ * is published, its target state not reached yet). Any other exit is a failure;
+ * the CLI still prints its summary when the failure came after the publish.
  */
 export async function interpretResult(
   config: Config,
   result: SpawnResult,
 ): Promise<InterpretedOutcome> {
-  if (result.exitCode !== 0 && result.exitCode !== 3) {
-    return { kind: 'failure', message: failureMessage(result.exitCode, result.stderr) };
-  }
-  const summary = parseSummary(result.stdout);
+  const ended = result.signal === null && (result.exitCode === 0 || result.exitCode === 3);
+  const cliFailure = failureMessage(result.exitCode, result.stderr, result.signal);
+  const fail = (message: string): InterpretedOutcome => ({
+    kind: 'failure',
+    message: ended ? `integrity: ${message}` : `${cliFailure} (${message})`,
+    published: null,
+  });
 
-  // The action always passes --receipt-out, so on a success/pending exit the
+  let summary: AttestSummary | null;
+  try {
+    summary = parseSummary(result.stdout);
+  } catch (error) {
+    return fail(errorMessage(error));
+  }
+  if (summary === null) {
+    return ended
+      ? fail('the CLI printed no JSON summary')
+      : { kind: 'failure', message: cliFailure, published: null };
+  }
+
+  // The action always passes --receipt-out, so once a record is published the
   // receipt must exist and agree with the summary. Absence or a mismatch means
-  // our own outputs are inconsistent, which we treat as an integrity failure.
+  // our own outputs are inconsistent, and none of them is passed on.
   const receipt = await readReceipt(config.receiptOut);
   if (receipt === null) {
-    return {
-      kind: 'failure',
-      message: `integrity: the attest receipt at ${config.receiptOut} was not written or could not be parsed`,
-    };
+    return fail(
+      `record ${summary.id} was published, but the attest receipt at ${config.receiptOut} was not written or could not be parsed`,
+    );
   }
   const mismatch = crossCheckReceipt(summary, receipt);
-  if (mismatch !== null) {
-    return { kind: 'failure', message: `integrity: ${mismatch}` };
-  }
+  if (mismatch !== null) return fail(mismatch);
 
-  const outputs = buildOutputs(summary, receipt, config);
-  const pending = isPending(summary, result.exitCode);
-  return { kind: pending ? 'pending' : 'success', summary, receipt, outputs };
+  const published = { summary, receipt, outputs: buildOutputs(summary, receipt, config) };
+  if (!ended) return { kind: 'failure', message: cliFailure, published };
+  return { kind: result.exitCode === 3 ? 'pending' : 'success', ...published };
 }
 
 function setOutputs(outputs: ActionOutputs): void {
   for (const [name, value] of Object.entries(outputs)) core.setOutput(name, value);
 }
 
+/** What to tell the user about a record whose target state was not reached. */
+function pendingMessage(config: Config, { summary }: PublishedRecord): string {
+  const reason =
+    summary.wait_error === undefined
+      ? `wait '${config.wait}' timed out after ${config.timeout}s`
+      : `its progress could not be followed: ${summary.wait_error}`;
+  return `Record ${summary.id} is published but still pending (${reason}). The gateway keeps working on it.`;
+}
+
 /** Run the action end to end. */
 export async function run(deps: RunDeps = defaultDeps): Promise<void> {
   const config = readInputs();
-  const target = resolveTarget();
-  const binaryPath = await acquireCli(config, target);
+  const binaryPath = await acquireCli(config);
 
-  // The action owns the certificates directory: recreate it empty so no stale or
-  // planted (symlinked) entry from a previous step can be uploaded or attached.
+  // A receipt left by an earlier step must never pass for this run's, and the
+  // action owns the certificates directory: recreate it empty so no stale or
+  // planted (symlinked) entry can be uploaded or attached.
+  await fs.rm(config.receiptOut, { force: true });
+  await fs.mkdir(path.dirname(config.receiptOut), { recursive: true });
   if (config.certificates) {
     await fs.rm(config.certificatesDir, { recursive: true, force: true });
     await fs.mkdir(config.certificatesDir, { recursive: true });
   }
 
-  const args = buildArgs(config);
-  const env = buildChildEnv(process.env, config.apiKey);
   core.info(`Running cardanowall attest (${config.mode} mode) ...`);
-  const result = await deps.spawn(binaryPath, args, {
+  const result = await deps.spawn(binaryPath, buildArgs(config), {
     cwd: config.workingDirectory,
-    env,
+    env: buildChildEnv(process.env, config.apiKey),
     stdin: config.seed,
   });
 
   const outcome = await interpretResult(config, result);
+  const published = outcome.kind === 'failure' ? outcome.published : outcome;
+  if (published !== null) {
+    setOutputs(published.outputs);
+    await writeStepSummary({ ...published, kind: outcome.kind });
+    core.setOutput('artifact-name', (await uploadArtifacts(config, published.summary)) ?? '');
+  }
+
   if (outcome.kind === 'failure') {
     core.setFailed(outcome.message);
     return;
   }
-
-  setOutputs(outcome.outputs);
-  await writeStepSummary({
-    summary: outcome.summary,
-    receipt: outcome.receipt,
-    outputs: outcome.outputs,
-    pending: outcome.kind === 'pending',
-  });
-  await uploadArtifacts(config, outcome.summary);
   await attachToRelease(config, outcome.summary);
 
   if (outcome.kind === 'pending') {
-    const message =
-      `Publish is still pending (wait '${config.wait}' timed out after ${config.timeout}s). ` +
-      `The transaction continues on the gateway; record id ${outcome.outputs['record-id']}.`;
+    const message = pendingMessage(config, outcome);
     if (config.failOnTimeout) core.setFailed(message);
     else core.warning(message);
   }

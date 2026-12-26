@@ -17,6 +17,8 @@ function baseRaw(overrides: Partial<RawInputs> = {}): RawInputs {
     paths: 'dist/app.tar.gz',
     commits: '',
     leaves: '',
+    hashAlg: '',
+    uris: '',
     publish: 'full-tree',
     anchorManifest: 'false',
     manifestOut: 'poe-manifest.json',
@@ -25,12 +27,11 @@ function baseRaw(overrides: Partial<RawInputs> = {}): RawInputs {
     timeout: '600',
     maxUsd: '',
     supersedes: '',
-    idempotencyKey: 'auto',
     certificates: 'false',
     network: 'mainnet',
     receiptOut: 'poe-receipt.json',
     uploadArtifact: 'auto',
-    artifactName: 'poe-attest',
+    artifactName: '',
     attachToRelease: 'false',
     releaseTag: '',
     overwriteReleaseAssets: 'true',
@@ -92,6 +93,17 @@ describe('resolveConfig security hardening', () => {
     expect(() =>
       resolveConfig(baseRaw({ gatewayUrl: 'http://gw.example/api/v1' }), '/work'),
     ).toThrow(/gateway-url must use https/);
+    // Every address of this machine, not loopback; and a host named after it.
+    for (const gatewayUrl of ['http://0.0.0.0:8080', 'http://localhost:1@evil.example/api/v1']) {
+      expect(() => resolveConfig(baseRaw({ gatewayUrl }), '/work')).toThrow(/must use https/);
+    }
+  });
+
+  it('refuses a cli-version that is not a bare version', () => {
+    expect(resolveConfig(baseRaw({ cliVersion: '1.2.3' }), '/work').cliVersion).toBe('1.2.3');
+    for (const cliVersion of ['v1.2.3', '1.2', '1.2.3/../../x']) {
+      expect(() => resolveConfig(baseRaw({ cliVersion }), '/work')).toThrow(/cli-version/);
+    }
   });
 });
 
@@ -158,7 +170,9 @@ describe('resolveConfig validation', () => {
   it('accepts well-formed max-usd and rejects garbage', () => {
     expect(resolveConfig(baseRaw({ maxUsd: '1.50' }), '/work').maxUsd).toBe('1.50');
     expect(resolveConfig(baseRaw({ maxUsd: '$0.02' }), '/work').maxUsd).toBe('$0.02');
-    expect(() => resolveConfig(baseRaw({ maxUsd: '1,50' }), '/work')).toThrow(/max-usd/);
+    for (const maxUsd of ['1,50', '.', '1.0000001']) {
+      expect(() => resolveConfig(baseRaw({ maxUsd }), '/work')).toThrow(/max-usd/);
+    }
   });
 
   it('validates supersedes as a 64-hex tx and lowercases it', () => {
@@ -173,8 +187,17 @@ describe('resolveConfig validation', () => {
     );
   });
 
-  it('defaults idempotency-key to auto and passes a seed through', () => {
-    expect(resolveConfig(baseRaw({ idempotencyKey: '' }), '/work').idempotencyKey).toBe('auto');
+  it('reads hash-alg and uris as one value per line', () => {
+    const config = resolveConfig(
+      baseRaw({ hashAlg: 'sha2-256\nblake2b-256\n', uris: 'ipfs://a\n ar://b ' }),
+      '/work',
+    );
+    expect(config.hashAlgs).toEqual(['sha2-256', 'blake2b-256']);
+    expect(config.uris).toEqual(['ipfs://a', 'ar://b']);
+    expect(() => resolveConfig(baseRaw({ hashAlg: 'md5' }), '/work')).toThrow(/hash-alg/);
+  });
+
+  it('treats an empty seed as none', () => {
     expect(resolveConfig(baseRaw({ seed: '' }), '/work').seed).toBeNull();
     expect(resolveConfig(baseRaw({ seed: 'L309-SEED-1abc' }), '/work').seed).toBe('L309-SEED-1abc');
   });

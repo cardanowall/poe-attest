@@ -1,7 +1,7 @@
 // Best-effort attachment of the receipt/manifest/certificates to a GitHub
 // release. Which release is resolved from (in order) the release-tag input, a
 // release event payload, or a pushed tag ref. Requires `contents: write`. Like
-// artifact upload, the anchor has already succeeded, so failures here warn.
+// artifact upload, this runs after the record is published, so failures here warn.
 
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -41,6 +41,65 @@ interface ResolvedRelease {
   id: number;
   tag: string;
   draft: boolean;
+}
+
+/** The operations on one release's assets that attaching needs; injectable for tests. */
+export interface ReleaseAssets {
+  list(): Promise<{ id: number; name: string }[]>;
+  upload(name: string, data: Buffer): Promise<number>;
+  rename(id: number, name: string): Promise<void>;
+  remove(id: number): Promise<void>;
+}
+
+/**
+ * Attach every file under a name that starts with the record id, so that the
+ * legs of a matrix, or two steps of one release, keep a receipt each. A name that
+ * is taken therefore belongs to an earlier run of the same record.
+ *
+ * Replacing an asset never leaves the release without one: the new file goes up
+ * under a temporary name first, and takes the final name once the old one is
+ * gone. Failures warn, file by file.
+ */
+export async function attachFiles(
+  assets: ReleaseAssets,
+  files: readonly string[],
+  recordId: string,
+  overwrite: boolean,
+): Promise<string[]> {
+  const existing = new Map<string, number>();
+  try {
+    for (const { id, name } of await assets.list()) existing.set(name, id);
+  } catch (error) {
+    core.warning(`Could not list existing release assets: ${errorMessage(error)}`);
+  }
+
+  const attached: string[] = [];
+  for (const file of files) {
+    const name = `${recordId}-${path.basename(file)}`;
+    try {
+      const data = await fs.readFile(file);
+      const priorId = existing.get(name);
+      if (priorId === undefined) {
+        await assets.upload(name, data);
+      } else if (overwrite) {
+        const temporaryName = `${name}.new`;
+        const leftoverId = existing.get(temporaryName);
+        if (leftoverId !== undefined) await assets.remove(leftoverId);
+        const newId = await assets.upload(temporaryName, data);
+        await assets.remove(priorId);
+        await assets.rename(newId, name);
+      } else {
+        core.warning(
+          `Release asset '${name}' already exists; set overwrite-release-assets: true to replace it. Skipping.`,
+        );
+        continue;
+      }
+      attached.push(name);
+    } catch (error) {
+      core.warning(`Could not attach '${name}' to the release: ${errorMessage(error)}`);
+    }
+  }
+  return attached;
 }
 
 /** Upload every output file to the resolved release; warn (never fail) on error. */
@@ -93,53 +152,32 @@ export async function attachToRelease(config: Config, summary: AttestSummary): P
     return;
   }
 
-  const existing = new Map<string, number>();
-  try {
-    const assets = await octokit.paginate(octokit.rest.repos.listReleaseAssets, {
-      owner,
-      repo,
-      release_id: release.id,
-      per_page: 100,
-    });
-    for (const asset of assets) existing.set(asset.name, asset.id);
-  } catch (error) {
-    core.warning(`Could not list existing release assets: ${errorMessage(error)}`);
-  }
-
-  const attempted = new Set<string>();
-  for (const file of files) {
-    const name = path.basename(file);
-    if (attempted.has(name)) {
-      core.warning(`Two output files share the basename '${name}'; attaching only the first.`);
-      continue;
-    }
-    attempted.add(name);
-    try {
-      const priorId = existing.get(name);
-      if (priorId !== undefined) {
-        if (!config.overwriteReleaseAssets) {
-          core.warning(
-            `Release asset '${name}' already exists; set overwrite-release-assets: true to replace it. Skipping.`,
-          );
-          continue;
-        }
-        await octokit.rest.repos.deleteReleaseAsset({ owner, repo, asset_id: priorId });
-        existing.delete(name);
-      }
-      const data = await fs.readFile(file);
-      const { data: created } = await octokit.rest.repos.uploadReleaseAsset({
+  const { repos } = octokit.rest;
+  const assets: ReleaseAssets = {
+    list: () =>
+      octokit.paginate(repos.listReleaseAssets, {
         owner,
         repo,
         release_id: release.id,
-        name,
-        data: data as unknown as string,
-      });
-      existing.set(name, created.id);
-      core.info(`Attached '${name}' to release '${release.tag}'.`);
-    } catch (error) {
-      core.warning(
-        `Could not attach '${name}' to release '${release.tag}': ${errorMessage(error)}`,
-      );
-    }
-  }
+        per_page: 100,
+      }),
+    upload: async (name, data) =>
+      (
+        await repos.uploadReleaseAsset({
+          owner,
+          repo,
+          release_id: release.id,
+          name,
+          data: data as unknown as string,
+        })
+      ).data.id,
+    rename: async (id, name) => {
+      await repos.updateReleaseAsset({ owner, repo, asset_id: id, name });
+    },
+    remove: async (id) => {
+      await repos.deleteReleaseAsset({ owner, repo, asset_id: id });
+    },
+  };
+  const attached = await attachFiles(assets, files, summary.id, config.overwriteReleaseAssets);
+  for (const name of attached) core.info(`Attached '${name}' to release '${release.tag}'.`);
 }

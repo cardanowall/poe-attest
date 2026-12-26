@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Config } from './inputs';
-import { buildArgs, buildChildEnv } from './run-cli';
+import { buildArgs, buildChildEnv, spawnCli } from './run-cli';
 
 function cfg(overrides: Partial<Config> = {}): Config {
   return {
@@ -11,6 +11,8 @@ function cfg(overrides: Partial<Config> = {}): Config {
     paths: ['dist/app.tar.gz'],
     commits: '',
     leaves: [],
+    hashAlgs: [],
+    uris: [],
     publish: 'full-tree',
     anchorManifest: false,
     seed: null,
@@ -18,7 +20,6 @@ function cfg(overrides: Partial<Config> = {}): Config {
     timeout: 600,
     maxUsd: null,
     supersedes: null,
-    idempotencyKey: 'auto',
     certificates: false,
     network: 'mainnet',
     workingDirectory: '/work',
@@ -87,7 +88,7 @@ describe('buildArgs', () => {
     expect(args).not.toContain('--paths');
   });
 
-  it('passes wait/timeout/network/publish/idempotency-key through', () => {
+  it('passes wait/timeout/network/publish through', () => {
     const args = buildArgs(
       cfg({ wait: 'submitted', timeout: 900, network: 'preprod', publish: 'root' }),
     );
@@ -95,7 +96,6 @@ describe('buildArgs', () => {
     expect(pairAt(args, '--timeout')).toBe('900');
     expect(pairAt(args, '--network')).toBe('preprod');
     expect(pairAt(args, '--publish')).toBe('root');
-    expect(pairAt(args, '--idempotency-key')).toBe('auto');
   });
 
   it('adds optional flags only when set', () => {
@@ -104,47 +104,75 @@ describe('buildArgs', () => {
     expect(bare).not.toContain('--supersedes');
     expect(bare).not.toContain('--certificates-dir');
     expect(bare).not.toContain('--seed-stdin');
+    expect(bare).not.toContain('--hash-alg');
+    expect(bare).not.toContain('--uri');
 
     const full = buildArgs(cfg({ maxUsd: '1.50', supersedes: 'f'.repeat(64), certificates: true }));
     expect(pairAt(full, '--max-usd')).toBe('1.50');
     expect(pairAt(full, '--supersedes')).toBe('f'.repeat(64));
     expect(pairAt(full, '--certificates-dir')).toBe('/work/poe-certificates');
   });
+
+  it('repeats --hash-alg and --uri per value', () => {
+    const args = buildArgs(
+      cfg({ hashAlgs: ['sha2-256', 'blake2b-256'], uris: ['ar://a', 'ipfs://b'] }),
+    );
+    const valuesOf = (flag: string) => args.filter((_, i) => args[i - 1] === flag);
+    expect(valuesOf('--hash-alg')).toEqual(['sha2-256', 'blake2b-256']);
+    expect(valuesOf('--uri')).toEqual(['ar://a', 'ipfs://b']);
+  });
 });
 
 describe('buildChildEnv', () => {
-  it('strips every CARDANOWALL_* var and injects only the API key', () => {
-    const base = {
-      PATH: '/usr/bin',
+  it('passes on what programs need and the API key, and nothing else of the step', () => {
+    const needed = {
+      Path: 'C:\\Windows',
       HOME: '/home/runner',
-      CARDANOWALL_SEED: 'leaked-seed',
-      CARDANOWALL_BASE_URL: 'https://evil.example',
-      CARDANOWALL_API_KEY: 'leaked-key',
-      CARDANOWALL_GATEWAY_PROFILE: 'evil',
+      LC_ALL: 'C.UTF-8',
+      https_proxy: 'http://proxy.example:3128',
+      SSL_CERT_FILE: '/etc/ssl/corp.pem',
+      GIT_CONFIG_GLOBAL: '/home/runner/.gitconfig',
     };
-    const env = buildChildEnv(base, 'cw_real_key');
-    expect(env['PATH']).toBe('/usr/bin');
-    expect(env['HOME']).toBe('/home/runner');
-    expect(env['CARDANOWALL_SEED']).toBeUndefined();
-    expect(env['CARDANOWALL_BASE_URL']).toBeUndefined();
-    expect(env['CARDANOWALL_GATEWAY_PROFILE']).toBeUndefined();
-    expect(env['CARDANOWALL_API_KEY']).toBe('cw_real_key');
-  });
-
-  it('strips mixed-case CARDANOWALL_* keys (Windows env is case-insensitive)', () => {
     const env = buildChildEnv(
-      { cardanowall_seed: 'leak', Cardanowall_Base_Url: 'https://evil', PATH: '/bin' },
-      'k',
+      {
+        ...needed,
+        INPUT_SEED: 'leaked-seed',
+        'INPUT_API-KEY': 'leaked-key',
+        'INPUT_GITHUB-TOKEN': 'leaked-token',
+        ACTIONS_RUNTIME_TOKEN: 'leaked-runtime-token',
+        GITHUB_TOKEN: 'leaked-token',
+        NPM_TOKEN: 'a secret of another step',
+        CARDANOWALL_SEED: 'leaked-seed',
+        cardanowall_base_url: 'https://evil.example',
+        LD_PRELOAD: '/tmp/evil.so',
+        TMPDIR: undefined,
+      },
+      'cw_real_key',
     );
-    expect(env['cardanowall_seed']).toBeUndefined();
-    expect(env['Cardanowall_Base_Url']).toBeUndefined();
-    expect(env['PATH']).toBe('/bin');
-    expect(env['CARDANOWALL_API_KEY']).toBe('k');
+    expect(env).toEqual({ ...needed, CARDANOWALL_API_KEY: 'cw_real_key' });
+  });
+});
+
+describe('spawnCli', () => {
+  const options = { cwd: process.cwd(), env: { PATH: process.env['PATH'] } };
+  const node = (script: string, stdin: string | null = null) =>
+    spawnCli(process.execPath, ['-e', script], { ...options, stdin });
+
+  it('returns both streams and the exit code, and hands over stdin', async () => {
+    const result = await node(
+      "process.stdin.on('data', (d) => { process.stdout.write('got ' + d); process.exitCode = 3; })",
+      'the seed',
+    );
+    expect(result).toEqual({ exitCode: 3, stdout: 'got the seed', stderr: '', signal: null });
   });
 
-  it('drops undefined inherited values', () => {
-    const env = buildChildEnv({ PATH: '/bin', EMPTY: undefined }, 'k');
-    expect('EMPTY' in env).toBe(false);
-    expect(env['PATH']).toBe('/bin');
+  it('tells a process that was killed from one that failed', async () => {
+    const result = await node("process.kill(process.pid, 'SIGKILL')");
+    expect(result.signal).toBe('SIGKILL');
+  });
+
+  it('survives a child that exits without reading its stdin', async () => {
+    const result = await node('process.exit(4)', 'x'.repeat(1 << 20));
+    expect(result.exitCode).toBe(4);
   });
 });

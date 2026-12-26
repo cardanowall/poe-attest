@@ -6,7 +6,7 @@
 
 import type { Target } from './platform';
 
-export const DEFAULT_CLI_VERSION = '0.12.0';
+export const DEFAULT_CLI_VERSION = '0.13.0';
 
 export interface CliPin {
   /** SHA-256 of the release archive (`.tar.gz` / `.zip`). */
@@ -17,23 +17,23 @@ export interface CliPin {
 
 export const CLI_PINS: Record<Target, CliPin> = {
   'x86_64-unknown-linux-musl': {
-    archiveSha256: '1bb729ec11086bb3a1977f665b1d55e7d8d6af0c01ab15b12d9c8a06691f1370',
-    binarySha256: 'ac43f67ee3ef4372836e358613f255a61f7997ef9021972da41b74b767efcc2c',
+    archiveSha256: '48c6896f12e38c7809f90d495557cc3474c87fb142a0e88e056efe49b4a46592',
+    binarySha256: '9393c897bfd2982c0dcd83f8c23d9a9e1a675c58b729bac60f1c59326663ab3d',
   },
   'aarch64-unknown-linux-musl': {
-    archiveSha256: 'cee7c7d7117ad0494bc0e17c9d03529da81cc4ea7de827f0be5aa50f9ca44ac3',
-    binarySha256: '208488ad62214de4fbac6a76c8e423cecf4a3ea18ceda41b502ee0a3b2c076b8',
+    archiveSha256: '9ad2864c49dc33c7af8377ed58ed5ec6c76525857d06d1bb9316521a56a06f45',
+    binarySha256: '26ba7efa770920bb1adf74edfb556e693f38a68fd6f575ed0ae6e48b1d1025a5',
   },
   'x86_64-apple-darwin': {
-    archiveSha256: '0f3352c02daab769e2faea8a6ca28a22f5e387dd3f2c17ea89533c0ff30cf0dc',
-    binarySha256: '2441b6df483f2ecf400ef1ca8597a68e74d5f729b7158c431e7017d7fd8ac4cb',
+    archiveSha256: '63ee7c396bf6593740f00bfe9821be036e219898d1c70333dfb2ebc8a638be38',
+    binarySha256: 'ff2ea055525d773ef4dd47865be42358506f80d45945c959edf40b5ae73f786a',
   },
   'aarch64-apple-darwin': {
-    archiveSha256: 'acaaf71ed9dcab61455c6c4fc1f7e207d3c954e226a66e25e891e2284560a5ed',
-    binarySha256: '258f175cbf7cf438e593bc70c0b45f69836b098413ac1a7a6ac2b6ff543b4b7c',
+    archiveSha256: 'b829ac06f9d42e5673b6c56dd1fec91777e0b0f9c96fbf4303776bec77be9619',
+    binarySha256: 'c3f3f00f938d4ffddc6e3a2099f18e9da6fac4656505423375b394ce82362f6c',
   },
   'x86_64-pc-windows-msvc': {
-    archiveSha256: '579e3d5d2586b68f0c8343646c4a34de8902fe8b2bd7be66bd3e0c6198f15ecc',
-    binarySha256: '0c8fd1811e2b1ac3113ff603d155ee95bf2ff985901efb050c2c368db600e6ed',
+    archiveSha256: '86dbb73d6ffe1cf1039b570b933d1cf81db2e4171e69ec6ce11bb4b5721e4506',
+    binarySha256: '19868405ab143092e29028c03782d444cf52e5cdfbaafc0ce9c56161a41feb64',
   },
 };
